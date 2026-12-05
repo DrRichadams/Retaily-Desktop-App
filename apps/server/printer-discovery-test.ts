@@ -117,6 +117,10 @@ function main() {
           read: async () => ({ state: "missing", configuration: null }),
           save: async () => { throw new Error("Not used by this discovery test"); },
         },
+        {
+          canReadConfiguration: async () => true,
+          authorizeSave: async () => async (commit) => commit(),
+        },
         (received) => received.sender === sender,
       );
 

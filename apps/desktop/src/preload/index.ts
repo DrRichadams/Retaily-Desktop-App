@@ -40,12 +40,19 @@ const retailyAPI = {
     }) => ipcRenderer.invoke("products:request", request),
   },
 
+  inventory: {
+    request: (request: {
+      method: "GET" | "POST" | "PATCH";
+      endpoint: string;
+      body?: unknown;
+    }) => ipcRenderer.invoke("inventory:request", request),
+  },
+
   sales: {
     createSale: (input: unknown, idempotencyKey: string) =>
       ipcRenderer.invoke("sales:create", input, idempotencyKey),
 
-    listSales: (query?: unknown) =>
-      ipcRenderer.invoke("sales:list", query),
+    listSales: (query?: unknown) => ipcRenderer.invoke("sales:list", query),
 
     getSale: (id: string) => ipcRenderer.invoke("sales:get", id),
 
@@ -63,9 +70,13 @@ const retailyAPI = {
     printers: {
       discover: () => ipcRenderer.invoke("hardware:printers:discover"),
       getDiscoveryStatus: () => ipcRenderer.invoke("hardware:printers:status"),
-      readConfiguration: () => ipcRenderer.invoke("hardware:printers:config:read"),
-      saveConfiguration: (configuration: { printerId: string; paperWidth: "58mm" | "80mm" }) =>
-        ipcRenderer.invoke("hardware:printers:config:save", configuration),
+      readConfiguration: () =>
+        ipcRenderer.invoke("hardware:printers:config:read"),
+      saveConfiguration: (configuration: {
+        printerId: string;
+        paperWidth: "58mm" | "80mm";
+      }) => ipcRenderer.invoke("hardware:printers:config:save", configuration),
+      testPrint: () => ipcRenderer.invoke("hardware:printers:test-print"),
     },
   },
 };

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import * as fileSystem from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -30,28 +30,48 @@ export interface PrinterConfigurationDiscovery {
   discover(): Promise<PrinterDiscoveryResponse>;
 }
 
-export function createFilePrinterConfigurationStorage(directory: string): PrinterConfigurationStorage {
+export type PrinterConfigurationCommitGuard = (
+  commit: () => Promise<PrinterConfiguration>,
+) => Promise<PrinterConfiguration>;
+
+export interface PrinterConfigurationFileOperations {
+  mkdir(path: string, options: { recursive: true }): Promise<unknown>;
+  readFile(path: string, encoding: "utf8"): Promise<string>;
+  rename(oldPath: string, newPath: string): Promise<void>;
+  rm(path: string, options: { force: true }): Promise<void>;
+  stat(path: string): Promise<{ size: number }>;
+  writeFile(
+    path: string,
+    data: string,
+    options: { encoding: "utf8"; flag: "wx" },
+  ): Promise<void>;
+}
+
+export function createFilePrinterConfigurationStorage(
+  directory: string,
+  operations: PrinterConfigurationFileOperations = fileSystem,
+): PrinterConfigurationStorage {
   const targetPath = path.join(directory, "printer-configuration.json");
 
   return {
     async read() {
       try {
-        const fileInfo = await stat(targetPath);
+        const fileInfo = await operations.stat(targetPath);
         if (fileInfo.size > 4096) throw new Error("Printer configuration file is too large.");
-        return await readFile(targetPath, "utf8");
+        return await operations.readFile(targetPath, "utf8");
       } catch (error) {
         if (isRecord(error) && error.code === "ENOENT") return null;
         throw error;
       }
     },
     async write(serializedConfiguration) {
-      await mkdir(directory, { recursive: true });
+      await operations.mkdir(directory, { recursive: true });
       const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
       try {
-        await writeFile(temporaryPath, serializedConfiguration, { encoding: "utf8", flag: "wx" });
-        await rename(temporaryPath, targetPath);
+        await operations.writeFile(temporaryPath, serializedConfiguration, { encoding: "utf8", flag: "wx" });
+        await operations.rename(temporaryPath, targetPath);
       } catch (error) {
-        await rm(temporaryPath, { force: true }).catch(() => undefined);
+        await operations.rm(temporaryPath, { force: true }).catch(() => undefined);
         throw error;
       }
     },
@@ -115,6 +135,8 @@ export function createPrinterConfigurationStore(
   storage: PrinterConfigurationStorage,
   now: () => string = () => new Date().toISOString(),
 ) {
+  let saveQueue: Promise<void> = Promise.resolve();
+
   return {
     async read(): Promise<PrinterConfigurationReadResult> {
       const serialized = await storage.read();
@@ -130,17 +152,22 @@ export function createPrinterConfigurationStore(
         ? { state: "configured", configuration }
         : { state: "invalid", configuration: null };
     },
-    async save(input: unknown): Promise<PrinterConfiguration> {
-      const validInput = validatePrinterConfigurationInput(input);
-      if (!validInput) throw new HardwareError("INVALID_CONFIGURATION", "rejected");
-      const configuration = validatePrinterConfiguration({
-        version: PRINTER_CONFIGURATION_VERSION,
-        ...validInput,
-        updatedAt: now(),
+    save(input: unknown): Promise<PrinterConfiguration> {
+      const operation = saveQueue.then(async () => {
+        const validInput = validatePrinterConfigurationInput(input);
+        if (!validInput) throw new HardwareError("INVALID_CONFIGURATION", "rejected");
+        const configuration = validatePrinterConfiguration({
+          version: PRINTER_CONFIGURATION_VERSION,
+          ...validInput,
+          updatedAt: now(),
+        });
+        if (!configuration) throw new HardwareError("INVALID_CONFIGURATION", "rejected");
+        await storage.write(JSON.stringify(configuration));
+        return configuration;
       });
-      if (!configuration) throw new HardwareError("INVALID_CONFIGURATION", "rejected");
-      await storage.write(JSON.stringify(configuration));
-      return configuration;
+      // FIFO ordering follows save() invocation order. A rejected save does not block later writes.
+      saveQueue = operation.then(() => undefined, () => undefined);
+      return operation;
     },
   };
 }
@@ -159,6 +186,8 @@ export function createPrinterConfigurationService(
   store: ReturnType<typeof createPrinterConfigurationStore>,
   discovery: PrinterConfigurationDiscovery,
 ) {
+  let saveQueue: Promise<void> = Promise.resolve();
+
   return {
     async read(): Promise<PrinterConfigurationReadResult> {
       const result = await store.read();
@@ -169,15 +198,24 @@ export function createPrinterConfigurationService(
         ? { state: "configured", configuration }
         : { state: "invalid", configuration: null };
     },
-    async save(input: unknown): Promise<PrinterConfiguration> {
-      const validInput = validatePrinterConfigurationInput(input);
-      if (!validInput) throw new HardwareError("INVALID_CONFIGURATION", "rejected");
-      const freshDiscovery = await discovery.discover();
-      if (freshDiscovery.status === "unavailable" ||
-          !freshDiscovery.devices.some((printer) => printer.identity.id === validInput.printerId)) {
-        throw new HardwareError("DEVICE_UNAVAILABLE", "rejected");
-      }
-      return store.save(validInput);
+    save(
+      input: unknown,
+      commitGuard?: PrinterConfigurationCommitGuard,
+    ): Promise<PrinterConfiguration> {
+      const operation = saveQueue.then(async () => {
+        const validInput = validatePrinterConfigurationInput(input);
+        if (!validInput) throw new HardwareError("INVALID_CONFIGURATION", "rejected");
+        const freshDiscovery = await discovery.discover();
+        if (freshDiscovery.status === "unavailable" ||
+            !freshDiscovery.devices.some((printer) => printer.identity.id === validInput.printerId)) {
+          throw new HardwareError("DEVICE_UNAVAILABLE", "rejected");
+        }
+        const commit = () => store.save(validInput);
+        return commitGuard ? commitGuard(commit) : commit();
+      });
+      // Serialize fresh validation and persistence in caller invocation order.
+      saveQueue = operation.then(() => undefined, () => undefined);
+      return operation;
     },
   };
 }

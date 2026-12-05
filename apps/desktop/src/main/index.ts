@@ -1,31 +1,52 @@
 import { app, BrowserWindow, ipcMain } from "electron";
 import path from "node:path";
-import {
-  createPrinterDiscoveryService,
-} from "./hardware/printer-discovery.js";
+import { createPrinterDiscoveryService } from "./hardware/printer-discovery.js";
 import {
   createFilePrinterConfigurationStorage,
   createPrinterConfigurationService,
   createPrinterConfigurationStore,
+  type PrinterConfiguration,
 } from "./hardware/printer-configuration.js";
 import {
   isTrustedPrinterIpcSender,
+  registerPrinterTestPrintIpcHandler,
   registerPrinterIpcHandlers,
 } from "./hardware/printer-ipc.js";
 import {
-  salesLocalFailure,
-} from "../shared/sales-ipc.js";
+  createElectronPrinterSubmissionPort,
+  createWindowsPrinterTestAdapter,
+} from "./hardware/windows-printer-test-adapter.js";
+import { requestPrinterPermissions } from "./hardware/printer-authorization.js";
+import { createMainSessionLifecycle } from "./session-lifecycle.js";
+import { salesLocalFailure } from "../shared/sales-ipc.js";
 import { requestSales } from "../shared/sales-transport.js";
 
 let mainWindow: BrowserWindow | null = null;
-let sessionToken: string | null = null;
+const sessionLifecycle = createMainSessionLifecycle();
 
-const printerDiscovery = createPrinterDiscoveryService({
+const printerQueueSource = {
   getPrinters: () => {
     if (!mainWindow) throw new Error("Printer discovery is unavailable.");
     return mainWindow.webContents.getPrintersAsync();
   },
-});
+};
+const printerDiscovery = createPrinterDiscoveryService(printerQueueSource);
+const printerTestAdapter = createWindowsPrinterTestAdapter(
+  printerQueueSource,
+  createElectronPrinterSubmissionPort(
+    () =>
+      new BrowserWindow({
+        width: 420,
+        height: 520,
+        show: false,
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      }),
+  ),
+);
 
 const SERVER_URL = "http://127.0.0.1:4317";
 const UUID_PATTERN =
@@ -53,7 +74,11 @@ async function salesRequest<T>(
   endpoint: string,
   options: RequestInit = {},
 ): Promise<import("../shared/sales-ipc.js").SalesIpcResult<T>> {
-  return requestSales<T>(`${SERVER_URL}${endpoint}`, options, sessionToken);
+  return requestSales<T>(
+    `${SERVER_URL}${endpoint}`,
+    options,
+    sessionLifecycle.currentToken(),
+  );
 }
 
 function validateDate(value: unknown, field: string): string {
@@ -154,17 +179,19 @@ async function serverRequest<T>(
   endpoint: string,
   options: RequestInit = {},
   authenticated = false,
+  authenticatedToken?: string,
 ): Promise<T> {
   const headers = new Headers(options.headers);
 
   headers.set("Content-Type", "application/json");
 
   if (authenticated) {
-    if (!sessionToken) {
+    const token = authenticatedToken ?? sessionLifecycle.currentToken();
+    if (!token) {
       throw new Error("You are not logged in.");
     }
 
-    headers.set("Authorization", `Bearer ${sessionToken}`);
+    headers.set("Authorization", `Bearer ${token}`);
   }
 
   const response = await fetch(`${SERVER_URL}${endpoint}`, {
@@ -174,9 +201,10 @@ async function serverRequest<T>(
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    const errorMessage = isRecord(data) && typeof data.error === "string"
-      ? data.error
-      : `Server request failed (${response.status})`;
+    const errorMessage =
+      isRecord(data) && typeof data.error === "string"
+        ? data.error
+        : `Server request failed (${response.status})`;
     throw new Error(errorMessage);
   }
 
@@ -186,18 +214,65 @@ async function serverRequest<T>(
 function registerIpcHandlers() {
   const printerConfiguration = createPrinterConfigurationService(
     createPrinterConfigurationStore(
-      createFilePrinterConfigurationStorage(path.join(app.getPath("userData"), "hardware")),
+      createFilePrinterConfigurationStorage(
+        path.join(app.getPath("userData"), "hardware"),
+      ),
     ),
     printerDiscovery,
   );
+  const printerConfigurationAuthorization = {
+    async canReadConfiguration() {
+      return Boolean(
+        await sessionLifecycle.authorize(
+          ["settings.view", "settings.manage"],
+          (token) => requestPrinterPermissions(SERVER_URL, token),
+        ),
+      );
+    },
+    async authorizeSave() {
+      const session = await sessionLifecycle.authorize(
+        "settings.manage",
+        (token) => requestPrinterPermissions(SERVER_URL, token),
+      );
+      return session
+        ? (commit: () => Promise<PrinterConfiguration>) =>
+            sessionLifecycle.commitIfCurrent(session, commit)
+        : null;
+    },
+    async authorizeTestPrint() {
+      const session = await sessionLifecycle.authorize(
+        "settings.manage",
+        (token) => requestPrinterPermissions(SERVER_URL, token),
+      );
+      return session
+        ? <T>(submit: () => Promise<T>) =>
+            sessionLifecycle.commitIfCurrent(session, submit)
+        : null;
+    },
+  };
 
-  registerPrinterIpcHandlers(ipcMain, printerDiscovery, printerConfiguration, (event) =>
+  const isTrustedPrinterSender = (
+    event: import("electron").IpcMainInvokeEvent,
+  ) =>
     isTrustedPrinterIpcSender(
       event,
       mainWindow?.webContents,
       process.env.ELECTRON_RENDERER_URL,
       path.resolve(__dirname, "../renderer/index.html"),
-    ),
+    );
+  registerPrinterIpcHandlers(
+    ipcMain,
+    printerDiscovery,
+    printerConfiguration,
+    printerConfigurationAuthorization,
+    isTrustedPrinterSender,
+  );
+  registerPrinterTestPrintIpcHandler(
+    ipcMain,
+    printerConfiguration,
+    printerTestAdapter,
+    printerConfigurationAuthorization,
+    isTrustedPrinterSender,
   );
 
   ipcMain.handle("app:get-version", () => app.getVersion());
@@ -246,7 +321,7 @@ function registerIpcHandlers() {
         body: JSON.stringify(credentials),
       });
 
-      sessionToken = result.token;
+      await sessionLifecycle.replaceToken(result.token);
 
       return {
         success: result.success,
@@ -270,12 +345,18 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("auth:logout", async () => {
-    try {
-      if (sessionToken) {
-        await serverRequest("/api/auth/logout", { method: "POST" }, true);
+    const token = await sessionLifecycle.invalidate();
+    if (token) {
+      try {
+        await serverRequest(
+          "/api/auth/logout",
+          { method: "POST" },
+          true,
+          token,
+        );
+      } catch {
+        // Local invalidation remains authoritative if the server cannot be reached.
       }
-    } finally {
-      sessionToken = null;
     }
 
     return { success: true };
@@ -378,6 +459,51 @@ function registerIpcHandlers() {
   );
 
   // ==========================================
+  // INVENTORY
+  // Authenticated inventory API requests.
+  // Renderer is restricted to /api/inventory.
+  // ==========================================
+
+  ipcMain.handle(
+    "inventory:request",
+    async (
+      _event,
+      request: {
+        method: "GET" | "POST" | "PATCH";
+        endpoint: string;
+        body?: unknown;
+      },
+    ) => {
+      const allowedMethods = ["GET", "POST", "PATCH"];
+
+      if (!request || !allowedMethods.includes(request.method)) {
+        throw new Error("Unsupported inventory request.");
+      }
+
+      if (
+        typeof request.endpoint !== "string" ||
+        !request.endpoint.startsWith("/api/inventory") ||
+        request.endpoint.includes("..") ||
+        request.endpoint.includes("://") ||
+        !/^\/api\/inventory(?:\/|\?|$)/.test(request.endpoint)
+      ) {
+        throw new Error("Invalid inventory endpoint.");
+      }
+
+      return serverRequest(
+        request.endpoint,
+        {
+          method: request.method,
+          ...(request.body !== undefined
+            ? { body: JSON.stringify(request.body) }
+            : {}),
+        },
+        true,
+      );
+    },
+  );
+
+  // ==========================================
   // SALES
   // Fixed operations only; renderer cannot choose an endpoint or method.
   // ==========================================
@@ -414,7 +540,10 @@ function registerIpcHandlers() {
     try {
       return salesRequest(buildSalesListEndpoint(query), { method: "GET" });
     } catch {
-      return { ok: false, error: salesLocalFailure("Invalid sales list query.") };
+      return {
+        ok: false,
+        error: salesLocalFailure("Invalid sales list query."),
+      };
     }
   });
 
@@ -423,17 +552,19 @@ function registerIpcHandlers() {
       return { ok: false, error: salesLocalFailure("Invalid sale ID.") };
     }
 
-    return salesRequest(
-      `/api/sales/${encodeURIComponent(rawId)}`,
-      { method: "GET" },
-    );
+    return salesRequest(`/api/sales/${encodeURIComponent(rawId)}`, {
+      method: "GET",
+    });
   });
 
   ipcMain.handle(
     "sales:attempt:save",
     async (_event, input: unknown, rawIdempotencyKey: unknown) => {
       if (!isRecord(input)) {
-        return { ok: false, error: salesLocalFailure("Invalid checkout attempt request.") };
+        return {
+          ok: false,
+          error: salesLocalFailure("Invalid checkout attempt request."),
+        };
       }
       let idempotencyKey: string;
       try {
@@ -459,25 +590,28 @@ function registerIpcHandlers() {
     salesRequest("/api/sales/checkout-attempts", { method: "GET" }),
   );
 
-  ipcMain.handle("sales:attempt:get", async (_event, rawIdempotencyKey: unknown) => {
-    let idempotencyKey: string;
-    try {
-      idempotencyKey = validateIdempotencyKey(rawIdempotencyKey);
-    } catch {
-      return {
-        ok: false,
-        error: salesLocalFailure(
-          "A valid Idempotency-Key is required.",
-          "INVALID_IDEMPOTENCY_KEY",
-        ),
-      };
-    }
-    const query = new URLSearchParams({ idempotencyKey });
-    return salesRequest(
-      `/api/sales/checkout-attempts/by-key?${query.toString()}`,
-      { method: "GET" },
-    );
-  });
+  ipcMain.handle(
+    "sales:attempt:get",
+    async (_event, rawIdempotencyKey: unknown) => {
+      let idempotencyKey: string;
+      try {
+        idempotencyKey = validateIdempotencyKey(rawIdempotencyKey);
+      } catch {
+        return {
+          ok: false,
+          error: salesLocalFailure(
+            "A valid Idempotency-Key is required.",
+            "INVALID_IDEMPOTENCY_KEY",
+          ),
+        };
+      }
+      const query = new URLSearchParams({ idempotencyKey });
+      return salesRequest(
+        `/api/sales/checkout-attempts/by-key?${query.toString()}`,
+        { method: "GET" },
+      );
+    },
+  );
 }
 
 function createWindow() {

@@ -43,6 +43,12 @@ export interface PrinterQueueSource {
   getPrinters(): Promise<unknown>;
 }
 
+export interface ResolvedPrinterQueue {
+  printer: InstalledPrinter;
+  /** OS queue name retained in the main process for Electron's deviceName option. */
+  systemName: string;
+}
+
 const capabilityUnknown = <T>(): CapabilityState<T> => ({
   status: "unknown",
   reasonCode: "not-reported",
@@ -109,6 +115,24 @@ function toInstalledPrinter(value: unknown, observedAt: string): InstalledPrinte
       ? "not-accepting"
       : acceptingJobs === true ? "accepting" : "unknown",
   };
+}
+
+/** Resolves a discovered opaque ID back to its current OS queue name in main only. */
+export function resolveInstalledPrinterQueue(
+  printers: unknown,
+  printerId: string,
+  observedAt = new Date().toISOString(),
+): ResolvedPrinterQueue | null {
+  if (!Array.isArray(printers)) return null;
+  for (const value of printers) {
+    const printer = toInstalledPrinter(value, observedAt);
+    if (!printer || printer.identity.id !== printerId || !isRecord(value)) continue;
+    const systemName = value.name;
+    // Do not submit a normalized/altered name to the operating-system API.
+    if (typeof systemName !== "string" || safeName(systemName) !== systemName) return null;
+    return { printer, systemName };
+  }
+  return null;
 }
 
 function isIsoTimestamp(value: unknown): value is string {

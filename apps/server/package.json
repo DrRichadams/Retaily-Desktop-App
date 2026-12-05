@@ -15,6 +15,7 @@
     "test:hardware-core": "node hardware-core-test-runner.cjs",
     "test:printer-discovery": "node printer-discovery-test-runner.cjs",
     "test:printer-configuration": "node printer-configuration-test-runner.cjs",
+    "test:printer-test-print": "node printer-test-print-test-runner.cjs",
     "test:receipt": "node receipt-engine-test-runner.cjs",
     "start": "node dist/index.js"
   },
